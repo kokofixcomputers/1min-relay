@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import re
 import socket
 import time
 import uuid
@@ -183,6 +184,109 @@ def get_api_key():
     return h.split(" ", 1)[1].strip() or None
 
 
+TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def normalize_tools(data: dict):
+    """Accept both the current `tools`/`tool_choice` shape and the legacy
+    `functions`/`function_call` shape, and return them normalized as
+    (tools, tool_choice) using the current shape."""
+    tools = data.get("tools")
+    tool_choice = data.get("tool_choice")
+    if not tools and data.get("functions"):
+        tools = [{"type": "function", "function": f} for f in data["functions"]]
+        fc = data.get("function_call")
+        if isinstance(fc, dict) and fc.get("name"):
+            tool_choice = {"type": "function", "function": {"name": fc["name"]}}
+        elif fc in ("auto", "none"):
+            tool_choice = fc
+    return tools, tool_choice
+
+
+def build_tools_instructions(tools, tool_choice=None) -> str:
+    """Describe the requested tools to the model using an old-style,
+    prompt-based calling convention, since the upstream 1min.ai API has no
+    native tool-calling support."""
+    if not tools:
+        return ""
+
+    lines = [
+        "You have access to the following tools/functions. If, and only if, you need "
+        "to call one to fulfil the user's request, respond with nothing else but a "
+        "single block in exactly this format, then stop generating immediately:",
+        "<tool_call>",
+        '{"name": "<tool name>", "arguments": <a JSON object matching the tool parameters>}',
+        "</tool_call>",
+        "",
+        "Call at most ONE tool per response, and never write the tool's result or "
+        "continue the conversation yourself: the real result will be given back to "
+        "you in a follow-up message, after which you may call another tool if still "
+        "needed. Do not add any commentary before, after, or inside the block when "
+        "calling a tool. If no tool call is required, answer normally in plain text "
+        "without emitting any <tool_call> block.",
+        "",
+        "Available tools:",
+    ]
+    for t in tools:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        name = fn.get("name", "unknown")
+        desc = fn.get("description", "")
+        params = fn.get("parameters", {})
+        lines.append(f"- {name}: {desc}")
+        lines.append(f"  parameters (JSON Schema): {json.dumps(params, ensure_ascii=False)}")
+
+    if isinstance(tool_choice, dict):
+        forced = tool_choice.get("function", {}).get("name")
+        if forced:
+            lines.append(f'\nYou MUST call the tool named "{forced}" now, using the format above.')
+    elif tool_choice == "required":
+        lines.append("\nYou MUST call one of the tools above now, using the format above.")
+    elif tool_choice == "none":
+        lines.append("\nDo not call any tool for this message; answer in plain text only.")
+
+    return "\n".join(lines)
+
+
+def extract_tool_calls(text: str):
+    """Parse the first old-style <tool_call> block out of a model completion
+    and return (clean_text, tool_calls) in the OpenAI tool_calls shape.
+
+    Only the first block is honored, and everything from it onward is
+    dropped: the model was never actually paused to receive a real tool
+    result, so any further text (more <tool_call> blocks, fabricated "tool
+    result" text, etc.) is the model hallucinating the rest of the exchange
+    on its own rather than a genuine second call.
+    """
+    text = text or ""
+    match = TOOL_CALL_RE.search(text)
+    if not match:
+        return text.strip(), None
+
+    try:
+        obj = json.loads(match.group(1))
+        name = obj.get("name")
+    except Exception:
+        name = None
+
+    if not name:
+        return text[: match.start()].strip(), None
+
+    args = obj.get("arguments", {})
+    args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+    call = {
+        "id": f"call_{uuid.uuid4().hex[:24]}",
+        "type": "function",
+        "function": {"name": name, "arguments": args_str},
+    }
+    clean = text[: match.start()].strip()
+    return clean, [call]
+
+
+def render_tool_call_block(tool_call: dict) -> str:
+    fn = tool_call.get("function", {})
+    return f'<tool_call>\n{{"name": "{fn.get("name", "")}", "arguments": {fn.get("arguments", "{}")}}}\n</tool_call>'
+
+
 def normalize_text(content):
     if isinstance(content, list):
         parts = []
@@ -195,12 +299,30 @@ def normalize_text(content):
     return str(content).strip() if content is not None else ""
 
 
-def build_prompt(messages, new_input=""):
-    lines = ["Conversation History:\n"]
+def build_prompt(messages, new_input="", tools=None, tool_choice=None):
+    lines = []
+    instructions = build_tools_instructions(tools, tool_choice)
+    if instructions:
+        lines.append(instructions)
+        lines.append("")
+
+    lines.append("Conversation History:\n")
     for msg in messages:
         role = str(msg.get("role", "")).capitalize()
+
+        if msg.get("role") == "tool":
+            content = normalize_text(msg.get("content", "")) or "(no output)"
+            lines.append(f"Tool Result (call {msg.get('tool_call_id', '')}):\n{content}")
+            continue
+
         content = normalize_text(msg.get("content", ""))
+        tool_calls = msg.get("tool_calls")
+        if tool_calls:
+            blocks = "\n".join(render_tool_call_block(tc) for tc in tool_calls)
+            content = f"{content}\n{blocks}".strip() if content else blocks
+
         lines.append(f"{role}: {content}")
+
     if messages:
         lines.append("Respond like normal. Do not add role labels.")
         lines.append("User Message:\n")
@@ -247,9 +369,36 @@ def upload_image(url: str, headers: dict) -> str:
     return r.json()["fileContent"]["path"]
 
 
-def transform_chat(resp_json, model: str, prompt_tokens: int):
+def warn_if_web_used(resp_json):
+    """Log loudly if 1min.ai populated link/search content despite webSearch=false."""
+    try:
+        po = resp_json["aiRecord"]["aiRecordDetail"]["promptObject"]
+        links = po.get("linkContentList") or []
+        searches = po.get("searchContentList") or []
+        if links or searches:
+            logger.warning(
+                "Web content detected despite webSearch=false! links=%s searches=%s",
+                links, searches,
+            )
+    except Exception:
+        pass
+
+
+def transform_chat(resp_json, model: str, prompt_tokens: int, has_tools: bool = False):
+    warn_if_web_used(resp_json)
     text = resp_json["aiRecord"]["aiRecordDetail"]["resultObject"][0]
+
+    tool_calls = None
+    if has_tools:
+        text, tool_calls = extract_tool_calls(text)
+
     comp_tokens = token_count(text, model)
+    message = {"role": "assistant", "content": (text or None) if tool_calls else text}
+    finish_reason = "stop"
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        finish_reason = "tool_calls"
+
     return {
         "id": f"chatcmpl-{uuid.uuid4()}",
         "object": "chat.completion",
@@ -258,8 +407,8 @@ def transform_chat(resp_json, model: str, prompt_tokens: int):
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": finish_reason,
             }
         ],
         "usage": {
@@ -270,10 +419,7 @@ def transform_chat(resp_json, model: str, prompt_tokens: int):
     }
 
 
-def stream_chat(resp, model: str, prompt_tokens: int):
-    stream_id = f"chatcmpl-{uuid.uuid4()}"
-    chunks = []
-
+def iter_upstream_content(resp):
     for raw in resp.iter_lines(decode_unicode=False):
         if raw == b"":
             continue
@@ -291,34 +437,99 @@ def stream_chat(resp, model: str, prompt_tokens: int):
 
         try:
             parsed = json.loads(data)
-            content = parsed.get("content") or parsed.get("delta", {}).get("content") or ""
         except Exception:
-            content = data
-
-        if not content:
+            yield data
             continue
 
-        chunks.append(content)
+        # The "result" SSE event carries the full aiRecord (not a content
+        # delta) -- this is where linkContentList/searchContentList live,
+        # so check it here even though it yields no text of its own.
+        if "aiRecord" in parsed:
+            warn_if_web_used(parsed)
+            continue
+
+        content = parsed.get("content") or parsed.get("delta", {}).get("content") or ""
+        if content:
+            yield content
+
+
+def stream_chat(resp, model: str, prompt_tokens: int, has_tools: bool = False):
+    stream_id = f"chatcmpl-{uuid.uuid4()}"
+    chunks = []
+
+    if not has_tools:
+        for content in iter_upstream_content(resp):
+            chunks.append(content)
+            yield "data: " + json.dumps(
+                {
+                    "id": stream_id,
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
+                },
+                ensure_ascii=False,
+            ) + "\n\n"
+
+        full_text = "".join(chunks)
+        comp_tokens = token_count(full_text, model)
         yield "data: " + json.dumps(
             {
                 "id": stream_id,
                 "object": "chat.completion.chunk",
                 "created": int(time.time()),
                 "model": model,
-                "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": comp_tokens,
+                    "total_tokens": prompt_tokens + comp_tokens,
+                },
             },
             ensure_ascii=False,
         ) + "\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    # When tools are requested, the <tool_call> markers must be fully
+    # buffered before we can tell whether the completion is a tool call, so
+    # we cannot forward incremental deltas as they arrive from upstream.
+    for content in iter_upstream_content(resp):
+        chunks.append(content)
 
     full_text = "".join(chunks)
-    comp_tokens = token_count(full_text, model)
+    clean_text, tool_calls = extract_tool_calls(full_text)
+    comp_tokens = token_count(clean_text or full_text, model)
+
+    if tool_calls:
+        # Streaming tool_calls deltas must carry an "index" on each entry
+        # (unlike the non-streaming message.tool_calls shape) -- clients use
+        # it to merge argument fragments across chunks, and silently drop
+        # the whole delta if it's missing.
+        streamed_calls = [{**tc, "index": i} for i, tc in enumerate(tool_calls)]
+        delta = {"role": "assistant", "content": None, "tool_calls": streamed_calls}
+        finish_reason = "tool_calls"
+    else:
+        delta = {"role": "assistant", "content": clean_text}
+        finish_reason = "stop"
+
     yield "data: " + json.dumps(
         {
             "id": stream_id,
             "object": "chat.completion.chunk",
             "created": int(time.time()),
             "model": model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+        },
+        ensure_ascii=False,
+    ) + "\n\n"
+    yield "data: " + json.dumps(
+        {
+            "id": stream_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
             "usage": {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": comp_tokens,
@@ -360,16 +571,20 @@ def chat():
     if not messages:
         return error(1412)
 
-    last = messages[-1].get("content")
-    if not last:
+    last_message = messages[-1]
+    last = last_message.get("content")
+    if not last and last_message.get("role") != "tool" and not last_message.get("tool_calls"):
         return error(1423)
 
     model = data.get("model", "mistral-nemo")
     if STRICT_MODELS and model not in MODELS:
         return error(1002, model)
 
+    tools, tool_choice = normalize_tools(data)
+    has_tools = bool(tools) and tool_choice != "none"
+
     headers = {"API-KEY": api_key, "Content-Type": "application/json"}
-    prompt = build_prompt(messages, data.get("new_input", ""))
+    prompt = build_prompt(messages, data.get("new_input", ""), tools=tools, tool_choice=tool_choice)
 
     attachments = None
     content = messages[-1].get("content")
@@ -392,13 +607,22 @@ def chat():
         if image_paths:
             attachments = {"images": image_paths}
         if text_parts:
-            prompt = build_prompt(messages[:-1] + [{"role": "user", "content": "\n".join(text_parts)}], data.get("new_input", ""))
+            prompt = build_prompt(
+                messages[:-1] + [{"role": "user", "content": "\n".join(text_parts)}],
+                data.get("new_input", ""),
+                tools=tools,
+                tool_choice=tool_choice,
+            )
 
     prompt_tokens = token_count(prompt, model)
     payload = {
         "type": "UNIFY_CHAT_WITH_AI",
         "model": model,
-        "promptObject": {"prompt": prompt},
+        "promptObject": {
+            "prompt": prompt,
+            # Force web search off regardless of account/UI defaults.
+            "settings": {"webSearchSettings": {"webSearch": False}},
+        },
     }
     if attachments:
         payload["promptObject"]["attachments"] = attachments
@@ -407,7 +631,7 @@ def chat():
         r = requests.post(CHAT_URL, json=payload, headers=headers, timeout=120)
         if r.status_code != 200:
             return upstream_error(r)
-        out = transform_chat(r.json(), model, prompt_tokens)
+        out = transform_chat(r.json(), model, prompt_tokens, has_tools=has_tools)
         resp = make_response(jsonify(out), 200)
         set_headers(resp)
         return resp
@@ -415,7 +639,7 @@ def chat():
     r = requests.post(STREAM_URL, data=json.dumps(payload), headers=headers, stream=True, timeout=120)
     if r.status_code != 200:
         return upstream_error(r)
-    return Response(stream_chat(r, model, prompt_tokens), content_type="text/event-stream")
+    return Response(stream_chat(r, model, prompt_tokens, has_tools=has_tools), content_type="text/event-stream")
 
 
 @app.route("/v1/images/generations", methods=["POST", "OPTIONS"])
