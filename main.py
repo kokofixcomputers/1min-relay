@@ -35,6 +35,8 @@ warnings.filterwarnings("ignore", category=UserWarning, module="flask_limiter.ex
 logger = logging.getLogger("relay")
 coloredlogs.install(level=os.getenv("LOG_LEVEL", "INFO"), logger=logger)
 
+from updater import start_updater
+
 APP_NAME = os.getenv("APP_NAME", "relay")
 PORT = int(os.getenv("PORT", os.getenv("APP_PORT", 5001)))
 HOST = os.getenv("HOST", os.getenv("APP_HOST", "0.0.0.0"))
@@ -459,6 +461,7 @@ def images():
 
 
 if __name__ == "__main__":
+    start_updater()
     ip = socket.gethostbyname(socket.gethostname())
     pub = requests.get("https://api.ipify.org", timeout=10).text
 

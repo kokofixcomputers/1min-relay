@@ -63,6 +63,12 @@ Environment variables
 - PERMIT_MODELS_FROM_SUBSET_ONLY: Restrict model usage to the specified subset. Set to True to enforce, False to allow all models supported by 1min.ai. Default: True.
 - HOST: Host to expose HTTP server at. Default: '0.0.0.0'
 - PORT: Port to expose HTTP server at. Default: 5001
+- GITHUB_TOKEN (or GH_TOKEN): GitHub personal access token with read access to the private `kokofixcomputers/1minrelay-v4` repository. Set this on every node and load-balancer instance to enable automatic updates. The token is read from the environment and is not logged.
+- GITHUB_REPOSITORY: Repository in `owner/name` form. Default: `kokofixcomputers/1minrelay-v4`.
+- GITHUB_BRANCH: Branch to track. Default: `main`.
+- GITHUB_UPDATE_INTERVAL: Polling interval in seconds (minimum 60). Default: `300`.
+
+When `main.py` starts, it checks GitHub and then polls for changes in the background. Updated files are downloaded into the application directory on each instance; the running process is not restarted, so code changes take effect after the next manual/service restart. If no GitHub token is configured, automatic updates remain disabled. For Docker deployments, pass the token as an environment variable (for example via your deployment's secret store); do not put the token in source control.
 
 Self-build (Docker image from source)
 1) Build the Docker image:
